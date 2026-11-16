@@ -11,7 +11,7 @@ FLUX IS UNCHANGED. Sediment flux (q) and u_star_mean are still computed from
 the algorithm-chosen dominant sector, exactly as analysis.ipynb does. Only
 intermittency is re-anchored.
 
-Intermittency is reported four ways per point so they can be compared:
+Intermittency is reported five ways per point so they can be compared:
 
   raw            100 * (# timesteps above threshold) / total
                  no directional weighting at all
@@ -28,7 +28,35 @@ Intermittency is reported four ways per point so they can be compared:
                  the same "minus the reverse direction" logic as net_algo,
                  but anchored to observed migration instead of the best fit
 
-The migration-anchored sector is centred on (migration_direction + 180),
+  cosine_mig     100 * mean( above * cos(push_dir - migration_dir) )
+                 CONTINUOUS version of net_mig: instead of a binary 90-deg
+                 wedge (full credit out to +-90 deg, then a hard flip to full
+                 penalty past that), every above-threshold hour is weighted by
+                 how aligned it is with the migration direction. On-axis wind
+                 scores +1, exactly perpendicular wind scores 0, directly
+                 opposing wind scores -1, and everything in between is
+                 continuous. net_mig is the special case of this where every
+                 above-threshold hour happens to sit at exactly 0 or 180 deg
+                 off-axis -- cosine_mig strictly generalises it. Can go
+                 negative if more above-threshold time blows backward than
+                 forward; that is left as a signal rather than floored.
+
+FLUX is reported two ways as well:
+
+  q_m2s          unchanged from analysis.ipynb -- built from the MEAN wind
+                 speed in the algorithm's best-fit sector, then squared once.
+                 This underestimates true time-integrated transport whenever
+                 speed varies within the sector (mean(x)^2 <= mean(x^2) by
+                 Jensen's inequality), and is anchored to the algorithm's own
+                 sector, not to the observed migration direction.
+
+  q_cosine_mig_m2s   per-HOUR flux (speed -> u* -> excess^2, each hour)
+                 projected onto the migration axis via the same cos(offset)
+                 weighting as cosine_mig, then averaged. Fixes both issues
+                 above: anchored to observed migration, and the nonlinear
+                 excess^2 term is computed before averaging, not after.
+
+The migration-anchored sector/axis is centred on (migration_direction + 180),
 because ERA5 wdir is the direction wind blows FROM while migration direction
 is where the dunes move TO.
 
@@ -37,6 +65,8 @@ coarse to resolve) are flagged 'excluded' and dropped from the summary.
 
 Because age = t0 * N / intermittency, and net_mig <= net_algo by construction,
 switching to a migration-anchored value can only make ages the same or older.
+cosine_mig is not bounded by net_mig in the same way, since it can credit
+partial transport from oblique wind that the binary wedge counts as zero.
 
 Usage:
     python reanalyze_intermittency_by_migration.py \
@@ -137,6 +167,48 @@ def sediment_flux(u_star, u_star_cr, rho_s, d):
     return float(pref * max(excess, 0.0))
 
 
+def cosine_mig_metrics(wdir, spd, above, mig_deg, u_star_cr, rho_s, d, n_tot):
+    """Continuous, migration-anchored intermittency and flux.
+
+    Every hour is projected onto the migration axis via cos(offset), where
+    offset is the angle between that hour's wind PUSH direction and the
+    migration direction. Below-threshold hours contribute zero to both
+    quantities; above-threshold hours contribute fractionally according to
+    how aligned they are, including negative contributions for wind blowing
+    more than 90 deg off-axis (backward transport cancelling forward).
+
+    Returns (intermit_cosine_mig_pct, q_cosine_mig_m2s), both NaN if no
+    migration direction was resolved for this point.
+    """
+    if not np.isfinite(mig_deg):
+        return np.nan, np.nan
+
+    push = (wdir + 180.0) % 360.0                      # wind blows FROM wdir, TOWARD push
+    delta = ((push - mig_deg + 180.0) % 360.0) - 180.0  # signed offset, -180..180
+    cosd = np.cos(np.radians(delta))
+
+    intermit = 100.0 * float(np.sum(np.where(above, cosd, 0.0)) / n_tot)
+
+    # per-HOUR flux (not mean-speed-then-squared), projected onto the
+    # migration axis, then averaged OVER ABOVE-THRESHOLD HOURS ONLY --
+    # conditional on a transport event occurring, matching q_m2s's own
+    # convention (mean(spd[use_flux]) divides by the qualifying count, not
+    # by all hours). Averaging over all hours instead would bake "how often
+    # transport happens" into the flux value itself, double-counting against
+    # the separate /intermittency term the age formula already applies.
+    n_above = float(np.sum(above))
+    if n_above == 0:
+        return intermit, 0.0
+    u_star = KAPPA * spd / np.log(Z_MEAS / Z0)
+    excess = np.clip(u_star ** 2 - u_star_cr ** 2, 0.0, None)
+    pref = 25.0 * (RHO_AIR / rho_s) * np.sqrt(d / G)
+    q_inst = pref * excess
+    q_proj = np.where(above, q_inst * cosd, 0.0)
+    q_cosine = float(np.sum(q_proj) / n_above)
+
+    return intermit, q_cosine
+
+
 # ---------------- migration directions ----------------
 def load_migration(xlsx):
     """(lat,lon) -> (region, migration_deg, excluded_flag)."""
@@ -225,7 +297,8 @@ def main():
             rec.update(intermit_net_algo_pct=0.0, intermit_gross_mig_pct=0.0,
                        intermit_net_mig_pct=0.0, center_algo_deg=np.nan,
                        center_mig_deg=np.nan, sector_offset_deg=np.nan,
-                       u_star_mean=np.nan, q_m2s=0.0)
+                       u_star_mean=np.nan, q_m2s=0.0,
+                       intermit_cosine_mig_pct=0.0, q_cosine_mig_m2s=0.0)
             rows.append(rec)
             continue
 
@@ -254,12 +327,18 @@ def main():
             no_mig += 1
             c_mig = gross_mig = net_mig = offset = np.nan
 
+        # --- continuous cosine-projection version, same migration anchor ---
+        cosine_mig_pct, q_cosine_mig = cosine_mig_metrics(
+            wdir, spd, above, mig_deg, u_star_cr, rho_s, d, n_tot)
+
         rec.update(intermit_net_algo_pct=net_algo,
                    intermit_gross_mig_pct=gross_mig,
                    intermit_net_mig_pct=net_mig,
                    center_algo_deg=c_algo, center_mig_deg=c_mig,
                    sector_offset_deg=offset,
-                   u_star_mean=u_star_mean, q_m2s=q)
+                   u_star_mean=u_star_mean, q_m2s=q,
+                   intermit_cosine_mig_pct=cosine_mig_pct,
+                   q_cosine_mig_m2s=q_cosine_mig)
         rows.append(rec)
 
     df = pd.DataFrame(rows)
@@ -286,19 +365,30 @@ def main():
     # ---- per-region comparison ----
     d2 = df[~df["excluded"]].copy()
     print("\n=== PER-REGION MEDIAN INTERMITTENCY, % (excluded rows dropped) ===")
-    print(f"{'region':26s} {'raw':>7} {'net_algo':>9} {'gross_mig':>10} "
-          f"{'net_mig':>8} {'netmig/algo':>12} {'offset':>7}  n")
+    print(f"{'region':26s} {'raw':>7} {'net_algo':>9} {'net_mig':>8} "
+          f"{'cos_mig':>8} {'cos/net':>8} {'offset':>7}  n")
     for reg, g in d2.groupby("region"):
-        ratio = (g["intermit_net_mig_pct"] / g["intermit_net_algo_pct"]).median()
+        ratio = (g["intermit_cosine_mig_pct"] / g["intermit_net_mig_pct"]).median()
         print(f"{reg:26s} {g['intermit_raw_pct'].median():>7.2f} "
               f"{g['intermit_net_algo_pct'].median():>9.2f} "
-              f"{g['intermit_gross_mig_pct'].median():>10.2f} "
               f"{g['intermit_net_mig_pct'].median():>8.2f} "
-              f"{ratio:>12.2f} {g['sector_offset_deg'].median():>7.0f}  {len(g)}")
+              f"{g['intermit_cosine_mig_pct'].median():>8.2f} "
+              f"{ratio:>8.2f} {g['sector_offset_deg'].median():>7.0f}  {len(g)}")
+
+    print("\n=== PER-REGION MEDIAN FLUX, m^2/s (excluded rows dropped) ===")
+    print(f"{'region':26s} {'q_m2s (algo sector)':>20} {'q_cosine_mig_m2s':>18}  n")
+    for reg, g in d2.groupby("region"):
+        print(f"{reg:26s} {g['q_m2s'].median():>20.3e} "
+              f"{g['q_cosine_mig_m2s'].median():>18.3e}  {len(g)}")
 
     print("\nnetmig/algo < 1 lowers intermittency and therefore RAISES age by")
     print("the inverse factor. 'offset' is how far the observed migration")
-    print("sector sits from the algorithm's best-fit sector.")
+    print("sector sits from the algorithm's best-fit sector. cos_mig is the")
+    print("continuous migration-anchored intermittency; cos/net compares it")
+    print("to the binary net_mig it generalises -- values >1 mean the binary")
+    print("wedge was throwing away real oblique-transport credit, <1 can")
+    print("happen if net_mig's hard 90-deg cutoff was keeping in more")
+    print("near-perpendicular hours than their small cosine weight deserves.")
 
 
 if __name__ == "__main__":
