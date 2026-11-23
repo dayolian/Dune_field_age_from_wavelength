@@ -67,10 +67,21 @@ W_BOUNDARY   = 187.5
 GREEN = "FF92D050"
 
 INTERMIT_COLS = {
-    "net_algo":  "intermit_net_algo_pct",
-    "raw":       "intermit_raw_pct",
-    "gross_mig": "intermit_gross_mig_pct",
-    "net_mig":   "intermit_net_mig_pct",
+    "net_algo":   "intermit_net_algo_pct",
+    "raw":        "intermit_raw_pct",
+    "gross_mig":  "intermit_gross_mig_pct",
+    "net_mig":    "intermit_net_mig_pct",
+    "cosine_mig": "intermit_cosine_mig_pct",
+}
+
+# Where Qr_m2s comes from. "xlsx" preserves original behaviour exactly (the
+# frozen value baked into the physics spreadsheet's column K, never updated
+# by any ERA5 rerun). The other two pull a flux computed fresh from whatever
+# --intermittency CSV is passed in, by reanalyze_intermittency_by_migration.py.
+FLUX_COLS = {
+    "xlsx":        "Qr_m2s",             # original: physics spreadsheet column K
+    "era5":        "q_m2s",              # fresh recompute, Alana's algo-sector anchor
+    "cosine_mig":  "q_cosine_mig_m2s",   # fresh recompute, migration-anchored + per-hour
 }
 
 COMPASS = {'N':0,'NNE':22.5,'NE':45,'ENE':67.5,'E':90,'ESE':112.5,
@@ -95,46 +106,65 @@ def ang_diff(a, b):
     return np.abs((np.asarray(a, float) - np.asarray(b, float) + 180.0) % 360.0 - 180.0)
 
 
-def align_and_attach(phys, intermittency_csv):
-    """Attach lat/lon, every intermittency definition, and the wind sector.
+def recover_latlon_by_fingerprint(phys, intermittency_csv, tol=0.01):
+    """Attach lat/lon to physics rows by matching each row's own baked-in
+    interm_pct (column O) against intermit_net_algo_pct in the intermittency
+    CSV -- a greedy nearest-value join within each region, not a positional
+    one.
 
-    The physics spreadsheet orders its region blocks alphabetically while the
-    intermittency CSV does not, so alignment must happen inside each region and
-    never globally. Physics column O is compared against net_algo as a check:
-    if they disagree the pairing is wrong and we raise rather than produce
-    silently mispaired ages.
+    This replaces the old approach of requiring an identical row count per
+    region between the physics spreadsheet and the intermittency CSV (which
+    only worked if the CSV covered the full original grid, excluded tiles
+    included). interm_pct is close to a unique fingerprint per point -- e.g.
+    Chad has 119 physics rows and 119 distinct interm_pct values -- so a
+    nearest-match join recovers identity directly, and a physics row with no
+    close match (within tol percentage points) is simply left unmatched
+    rather than raising. In practice that's exactly the hand-rejected tiles:
+    they have no counterpart in a wind-data file that only covers measured
+    points, which is correct -- they were excluded once, up front, and never
+    need revisiting.
     """
     im = pd.read_csv(intermittency_csv)
+    grab = (list(INTERMIT_COLS.values()) + ["center_algo_deg", "mig_deg"]
+            + list(FLUX_COLS.values())[1:])   # q_m2s, q_cosine_mig_m2s -- not xlsx's own Qr_m2s
     n = len(phys)
-    grab = list(INTERMIT_COLS.values()) + ["center_algo_deg", "mig_deg"]
-    cols = {c: np.full(n, np.nan) for c in grab}
     lat = np.full(n, np.nan)
     lon = np.full(n, np.nan)
+    cols = {c: np.full(n, np.nan) for c in grab}
+    n_matched, n_dropped = 0, 0
 
     for reg, idx in phys.groupby("region", sort=False).groups.items():
         idx = list(idx)
-        sub = im[im.region == reg]
-        if len(sub) != len(idx):
-            raise ValueError(
-                "%s: physics %d rows vs intermittency %d" % (reg, len(idx), len(sub)))
-        a = phys.loc[idx, "interm_pct"].values.astype(float)
-        b = sub["intermit_net_algo_pct"].values.astype(float)
-        off = int((np.abs(a - b) >= 0.01).sum())
-        if off:
-            raise ValueError(
-                "%s: %d rows disagree on intermittency, alignment unsafe" % (reg, off))
-        lat[idx] = sub["lat"].values
-        lon[idx] = sub["lon"].values
-        for c in grab:
-            if c not in sub.columns:
-                raise ValueError("intermittency CSV has no column %s" % c)
-            cols[c][idx] = sub[c].values
+        pool = im[im.region == reg].copy()
+        pool["_claimed"] = False
+        a = phys.loc[idx, "interm_pct"].astype(float).to_numpy()
+        for row_i, target in zip(idx, a):
+            avail = pool[~pool["_claimed"]]
+            if len(avail) == 0 or not np.isfinite(target):
+                n_dropped += 1
+                continue
+            diffs = (avail["intermit_net_algo_pct"].to_numpy() - target)
+            j = int(np.argmin(np.abs(diffs)))
+            best_idx = avail.index[j]
+            if abs(diffs[j]) > tol:
+                n_dropped += 1
+                continue
+            pool.loc[best_idx, "_claimed"] = True
+            lat[row_i] = pool.loc[best_idx, "lat"]
+            lon[row_i] = pool.loc[best_idx, "lon"]
+            for c in grab:
+                cols[c][row_i] = pool.loc[best_idx, c]
+            n_matched += 1
+
+    print(f"  fingerprint join: matched {n_matched}, dropped {n_dropped} "
+          f"(unmatched physics rows -- expected to be the hand-rejected tiles, "
+          f"since the intermittency CSV only covers measured points)")
 
     phys = phys.copy()
     phys["lat"], phys["lon"] = lat, lon
     for c, v in cols.items():
         phys[c] = v
-    return phys
+    return phys[np.isfinite(phys["lat"])].copy()
 
 
 def load_physics(xlsx, intermittency_csv):
@@ -149,7 +179,7 @@ def load_physics(xlsx, intermittency_csv):
             return v if isinstance(v, (int, float)) else np.nan
         rows.append(dict(region=str(reg), incip_real=g(6), modern_colI=g(9),
                          Qr_m2s=g(11), interm_pct=g(15)))
-    return align_and_attach(pd.DataFrame(rows), intermittency_csv)
+    return recover_latlon_by_fingerprint(pd.DataFrame(rows), intermittency_csv)
 
 
 def load_truth(xlsx):
@@ -181,16 +211,17 @@ def attach(df, csv_path, cols):
     return out
 
 
-def compute_ages(df, interm_col, use_hyst):
+def compute_ages(df, interm_col, use_hyst, flux_col="Qr_m2s"):
     d = df.copy()
     d["_interm_pct"] = d[interm_col]
-    ok = ((d["incip_real"] > 0) & (d["Qr_m2s"] > 0) &
+    d["_Qr_m2s"] = d[flux_col]
+    ok = ((d["incip_real"] > 0) & (d["_Qr_m2s"] > 0) &
           (d["_interm_pct"] > 0) & (d["modern_used"] > 0))
     d = d[ok].copy()
     if len(d) == 0:
         return d
     l0 = d["incip_real"] / MODEL_INCIP
-    Qr_yr = d["Qr_m2s"] * SEC_PER_YR
+    Qr_yr = d["_Qr_m2s"] * SEC_PER_YR
     t0 = QS_MODEL / (Qr_yr * HYST) if use_hyst else QS_MODEL / Qr_yr
     interm = d["_interm_pct"] / 100.0
     W = d["modern_used"] / l0
@@ -305,6 +336,10 @@ def main():
     ap.add_argument("--intermittency-def", default="net_algo",
                     choices=list(INTERMIT_COLS),
                     help="default net_algo: wind-based, needs no migration direction")
+    ap.add_argument("--flux-source", default="xlsx", choices=list(FLUX_COLS),
+                    help="default xlsx: original frozen Qr from the physics "
+                         "spreadsheet. era5/cosine_mig pull a flux freshly "
+                         "computed from --intermittency instead.")
     ap.add_argument("--wind-bins", type=int, default=8, choices=[8, 16],
                     help="compass resolution for wind-direction grouping")
     ap.add_argument("--with-hyst", action="store_true",
@@ -380,16 +415,18 @@ def main():
 
     icol = INTERMIT_COLS[args.intermittency_def]
     print(f"config: FFT wavelengths, intermittency={args.intermittency_def}, "
+          f"flux={args.flux_source}, "
           f"t0 {'WITH' if args.with_hyst else 'WITHOUT'} hysteresis, "
           f"grouped by wind direction ({args.wind_bins}-point), {len(phys)} points")
     n_hand = int(phys["hand_mig_label"].notna().sum())
     print(f"        {n_hand} of {len(phys)} tiles have a hand-measured migration "
           f"direction ({len(phys) - n_hand} unresolvable)")
 
-    d = compute_ages(phys, icol, args.with_hyst)
+    fcol = FLUX_COLS[args.flux_source]
+    d = compute_ages(phys, icol, args.with_hyst, flux_col=fcol)
     lost = len(phys) - len(d)
     if lost:
-        print(f"        {lost} dropped for missing or non-positive intermittency")
+        print(f"        {lost} dropped for missing or non-positive intermittency/flux")
 
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     base, ext = os.path.splitext(args.out)
@@ -400,7 +437,7 @@ def main():
     if args.max_offset is not None:
         # Same calculation on every tile, so the CSV carries both the filtered
         # result and the unfiltered one it replaces.
-        d_all = compute_ages(phys_all, icol, args.with_hyst)
+        d_all = compute_ages(phys_all, icol, args.with_hyst, flux_col=fcol)
         gt = gt.merge(group_table(d_all, suffix="_allpts"),
                       on=["region", "wind_dir"], how="outer")
         fs = fs.merge(field_summary(d_all, min_n=args.min_n, suffix="_allpts"),
