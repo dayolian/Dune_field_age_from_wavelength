@@ -72,8 +72,11 @@ Usage:
     python reanalyze_intermittency_by_migration.py \
         --base ~/Desktop/era5_wind_ts \
         --truth dune_migration_and_lambda_corrected.xlsx \
-        --reference flux_lambda_by_coordinate.csv \
+        --migration-review migration_review.csv \
         --out intermittency_by_migration.csv
+
+--migration-review swaps in the directions from the manual review GUI
+(migration_review_app.py). Without it, column E of the spreadsheet is used.
 """
 import os
 import glob
@@ -231,6 +234,32 @@ def load_migration(xlsx):
     return out
 
 
+def apply_migration_review(mig_map, review_csv):
+    """Override migration directions with the manual review (migration_review.csv
+    from migration_review_app.py). approved/adjusted -> reviewed_mig_deg;
+    unresolvable -> NaN; pending -> original label kept. Returns
+    (mig_map, source_map) where source_map[(lat,lon)] says which was used."""
+    rv = pd.read_csv(review_csv)
+    src = {k: "original" for k in mig_map}
+    counts = {"reviewed": 0, "unresolvable": 0, "pending": 0, "not_in_map": 0}
+    for r in rv.itertuples():
+        key = (round(float(r.lat), 2), round(float(r.lon), 2))
+        if key not in mig_map:
+            counts["not_in_map"] += 1
+            continue
+        region, _, excluded = mig_map[key]
+        if r.status in ("approved", "adjusted"):
+            mig_map[key] = (region, float(r.reviewed_mig_deg), excluded)
+            src[key] = "reviewed"; counts["reviewed"] += 1
+        elif r.status == "unresolvable":
+            mig_map[key] = (region, np.nan, excluded)
+            src[key] = "reviewed_unresolvable"; counts["unresolvable"] += 1
+        else:
+            counts["pending"] += 1
+    print(f"migration review applied from {review_csv}: {counts}")
+    return mig_map, src
+
+
 def parse_lat_lon(name):
     try:
         a, b = name.split("_lon")
@@ -247,12 +276,19 @@ def main():
     ap.add_argument("--reference", default=None,
                     help="flux_lambda_by_coordinate.csv, to verify this script "
                          "reproduces the original numbers")
+    ap.add_argument("--migration-review", default=None,
+                    help="migration_review.csv from the review GUI. If given, its "
+                         "reviewed directions replace the spreadsheet's column E "
+                         "labels (unresolvable -> no direction; pending -> original)")
     ap.add_argument("--out", default="intermittency_by_migration.csv")
     args = ap.parse_args()
 
     base = os.path.expanduser(args.base)
     mig_map = load_migration(os.path.expanduser(args.truth))
     print(f"loaded migration directions for {len(mig_map)} points")
+    mig_src = {k: "original" for k in mig_map}
+    if args.migration_review:
+        mig_map, mig_src = apply_migration_review(mig_map, args.migration_review)
 
     folders = sorted(n for n in os.listdir(base)
                      if os.path.isdir(os.path.join(base, n))
@@ -289,7 +325,8 @@ def main():
         n_above = float(np.sum(above))
 
         rec = dict(lat=lat, lon=lon, region=region, excluded=excluded,
-                   mig_deg=mig_deg, u_star_cr=u_star_cr, U_cr=U_cr,
+                   mig_deg=mig_deg, mig_source=mig_src.get(key, "original"),
+                   u_star_cr=u_star_cr, U_cr=U_cr,
                    n_timesteps=int(n_tot), n_above=int(n_above),
                    intermit_raw_pct=100.0 * n_above / n_tot)
 

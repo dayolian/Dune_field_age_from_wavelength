@@ -418,9 +418,17 @@ def main():
           f"flux={args.flux_source}, "
           f"t0 {'WITH' if args.with_hyst else 'WITHOUT'} hysteresis, "
           f"grouped by wind direction ({args.wind_bins}-point), {len(phys)} points")
-    n_hand = int(phys["hand_mig_label"].notna().sum())
-    print(f"        {n_hand} of {len(phys)} tiles have a hand-measured migration "
-          f"direction ({len(phys) - n_hand} unresolvable)")
+    # Migration directions come from the --intermittency CSV (mig_deg), which
+    # carries whichever set reanalyze_intermittency_by_migration.py was given:
+    # spreadsheet column E, or the manual review via --migration-review.
+    n_mig = int(phys["mig_deg"].notna().sum())
+    src = (pd.read_csv(args.intermittency, usecols=lambda c: c == "mig_source")
+           if "mig_source" in pd.read_csv(args.intermittency, nrows=0).columns else None)
+    src_note = ("REVIEWED (migration_review.csv)"
+                if src is not None and (src["mig_source"] == "reviewed").any()
+                else "ORIGINAL (spreadsheet column E)")
+    print(f"        migration directions: {src_note}; {n_mig} of {len(phys)} tiles "
+          f"have one ({len(phys) - n_mig} unresolvable)")
 
     fcol = FLUX_COLS[args.flux_source]
     d = compute_ages(phys, icol, args.with_hyst, flux_col=fcol)
