@@ -24,6 +24,6 @@ results/*
 .DS_Store
 ~$*
 
-# OSL source spreadsheets stay private; only the compilation is shared
-OSL ages/*
-!OSL ages/published_ages_compilation.xlsx
+# source spreadsheets stay private; only the compilation is shared
+Published_Ages/*
+!Published_Ages/published_ages_compilation.xlsx
