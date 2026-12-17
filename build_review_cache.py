@@ -141,7 +141,7 @@ def main():
     os.makedirs(CACHE_DIR, exist_ok=True)
     fw = pd.read_csv("final_wavelengths.csv")
     meas = fw[fw.source == "fft_peak_verified_by_hand"].copy()
-    mig_map = load_migration_labels("dune_migration_and_lambda_corrected.xlsx")
+    mig_map = load_migration_labels("_archive/dune_migration_and_lambda_corrected.xlsx")
 
     prior = {}
     if os.path.exists(QUEUE_CSV):

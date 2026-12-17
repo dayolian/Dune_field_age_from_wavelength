@@ -2,37 +2,19 @@
 """
 plot_age_maps.py
 
-Maps dune-field ages with arrows showing the direction the ERA5 wind pushes the
-dunes. Arrow colour is the modelled age of that tile on a log scale.
+Maps of tile ages. Each tile is an arrow coloured by its age (log scale).
+By default the arrow points the way the dunes migrate (the reviewed direction,
+mig_deg); --arrows wind points it the way the dominant ERA5 winds push sand.
 
-Two outputs:
-  1. A global overview with every tile.
-  2. A grid of per-region panels, so individual dune fields are readable.
+Two figures: a global overview, and a grid of per-field panels.
 
-Optionally a third mode plots one arrow per wind-direction group at the group
-centroid, which is less cluttered but hides within-group scatter.
-
-The age physics is imported from ages_by_wind_group.py rather than duplicated,
-so the numbers here always match the field summary. No constants are redefined.
-
-Arrow direction is (center_algo_deg + 180) mod 360, the compass bearing the
-dominant transport sector pushes toward. center_algo_deg is the direction the
-wind blows FROM.
-
-Colour is log10(age in years). The default is the linear growth law with
-t0 = Qs/Qr. Pass --with-hyst for the t0 = Qs/(Qr*0.2) end of the bracket,
-which multiplies every age by 5 and shifts the whole colour scale.
+Ages come from compute_ages.tile_ages() applied to tile_inputs.csv, so the
+numbers are identical to results/ages_per_tile.csv. No constants are redefined.
 
 Cartopy is used for coastlines if it is installed, and quietly skipped if not.
-The maps are readable either way.
 
 Usage:
-    python plot_age_maps.py \
-        --physics new_model_age_analysis.xlsx \
-        --intermittency intermittency_by_migration.csv \
-        --truth ~/Desktop/era5_wind_ts/dune_migration_and_lambda_corrected.xlsx \
-        --wavelengths results/final_wavelengths.csv \
-        --outdir figures
+    python3 plot_age_maps.py --inputs tile_inputs.csv --outdir figures
 """
 import os
 import argparse
@@ -59,9 +41,7 @@ matplotlib.rcParams.update({
 from matplotlib.colors import Normalize
 from matplotlib.cm import ScalarMappable
 
-from ages_by_wind_group import (
-    load_physics, load_truth, attach, compute_ages, deg_to_label, INTERMIT_COLS,
-)
+from compute_ages import tile_ages, LIN_B
 
 from matplotlib.ticker import FuncFormatter
 from matplotlib.collections import LineCollection
@@ -144,52 +124,17 @@ def deg_formatter(axis):
 
 
 def build_tiles(args):
-    """Per-tile ages plus lat/lon and the wind push bearing."""
-    phys = load_physics(args.physics, args.intermittency)
-    truth = load_truth(args.truth)
-    keys = list(zip(phys["lat"].round(3), phys["lon"].round(3)))
-    phys["hand_mig_label"] = [truth.get(k, (None, False))[0] for k in keys]
-    phys["excluded"] = [truth.get(k, (None, False))[1] for k in keys]
-    phys = phys[~phys["excluded"]].copy()
-
-    phys = attach(phys, args.wavelengths, ["chosen_lambda_m"])
-    phys = phys[phys["chosen_lambda_m"].notna()].copy()
-    phys["modern_used"] = phys["chosen_lambda_m"]
-
-    push = (phys["center_algo_deg"] + 180.0) % 360.0
-    phys["wind_push_deg"] = push
-    phys["wind_dir"] = [deg_to_label(x, args.wind_bins) for x in push]
-    phys = phys[phys["wind_dir"].notna()].copy()
-
-    d = compute_ages(phys, INTERMIT_COLS[args.intermittency_def], args.with_hyst)
-    d = d[np.isfinite(d["linear"]) & (d["linear"] > 0)].copy()
-    d["logage"] = np.log10(d["linear"])
+    """Per-tile ages with lat/lon and the arrow bearing."""
+    d = tile_ages(pd.read_csv(args.inputs))
+    d = d[d["age_yr"].notna()].copy()
+    d["arrow_deg"] = d["mig_deg"] if args.arrows == "migration" else d["wind_push_deg"]
+    d["logage"] = np.log10(d["age_yr"])
     return d
-
-
-def group_centroids(d):
-    """One row per (region, wind_dir): mean position, geomean age, count."""
-    rows = []
-    for (reg, w), g in d.groupby(["region", "wind_dir"]):
-        v = g["linear"].to_numpy()
-        v = v[np.isfinite(v) & (v > 0)]
-        if not len(v):
-            continue
-        rows.append(dict(region=reg, wind_dir=w, n=len(g),
-                         lat=g["lat"].mean(), lon=g["lon"].mean(),
-                         # circular mean of the bearings
-                         wind_push_deg=np.degrees(np.arctan2(
-                             np.mean(np.sin(np.radians(g["wind_push_deg"]))),
-                             np.mean(np.cos(np.radians(g["wind_push_deg"]))))) % 360,
-                         linear=float(np.exp(np.mean(np.log(v))))))
-    out = pd.DataFrame(rows)
-    out["logage"] = np.log10(out["linear"])
-    return out
 
 
 def draw_arrows(ax, df, norm, scale, width, edge=False):
     """Quiver of compass-bearing arrows coloured by log10 age."""
-    ang = np.radians(df["wind_push_deg"].to_numpy())
+    ang = np.radians(df["arrow_deg"].to_numpy())
     u, v = np.sin(ang), np.cos(ang)      # bearing: 0=N, 90=E
     kw = dict(angles="uv", scale=scale, scale_units="width",
               width=width, cmap=CMAP, norm=norm, pivot="middle", zorder=3)
@@ -321,7 +266,7 @@ def plot_panels(d, norm, outpath, title, ncols=4):
         else:
             style_axes(ax, g.lon, g.lat, pad_frac=0.18)
         draw_arrows(ax, g, norm, scale=26, width=0.007, edge=True)
-        gm = float(np.exp(np.mean(np.log(g["linear"]))))
+        gm = float(np.exp(np.mean(np.log(g["age_yr"]))))
         ax.set_title(f"{reg}\nn={len(g)}   geomean {gm:.2e} yr", fontsize=10)
     for ax in axes[len(regs):]:
         ax.axis("off")
@@ -336,17 +281,10 @@ def plot_panels(d, norm, outpath, title, ncols=4):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--physics", default="new_model_age_analysis.xlsx")
-    ap.add_argument("--intermittency", default="intermittency_by_migration.csv")
-    ap.add_argument("--truth", default="dune_migration_and_lambda_corrected.xlsx")
-    ap.add_argument("--wavelengths", default="results/final_wavelengths.csv")
-    ap.add_argument("--intermittency-def", default="net_algo",
-                    choices=list(INTERMIT_COLS))
-    ap.add_argument("--wind-bins", type=int, default=8, choices=[8, 16])
-    ap.add_argument("--with-hyst", action="store_true",
-                    help="t0 = Qs/(Qr*0.2); multiplies every age by 5")
-    ap.add_argument("--groups", action="store_true",
-                    help="one arrow per wind group at its centroid, not per tile")
+    ap.add_argument("--inputs", default="tile_inputs.csv")
+    ap.add_argument("--arrows", default="migration", choices=["migration", "wind"],
+                    help="migration: reviewed dune migration direction (default); "
+                         "wind: direction the dominant ERA5 winds push sand")
     ap.add_argument("--coastlines", default=None,
                     help="world GeoJSON for continent outlines (only needed "
                          "if cartopy is not installed)")
@@ -363,43 +301,27 @@ def main():
     elif world_outlines() is not None:
         print(f"  drawing outlines from {COASTLINES_PATH or os.environ.get('COASTLINES')}")
     else:
-        print("  no coastline data: axes will have degree labels but no")
-        print("  continent outlines. Fix with either:")
-        print("    conda install -c conda-forge cartopy")
-        print("  or download a world GeoJSON and pass --coastlines PATH")
+        print("  no coastline data: install cartopy or pass --coastlines PATH")
 
-    plotted = group_centroids(d) if args.groups else d
-    if args.groups:
-        print(f"collapsed to {len(plotted)} wind-direction groups")
-
-    # Shared colour scale across both figures so they are comparable.
-    # Clipped to the 2nd-98th percentile: a handful of tiles sit within a few
-    # units of the linear intercept (W = 110.2) where the age collapses toward
-    # zero, and letting them set the scale washes out everything else. The
-    # colourbar is drawn with arrows to show values fall outside both ends.
-    lo, hi = np.percentile(plotted.logage, [2, 98])
+    # Shared colour scale across both figures, clipped to the 2nd-98th
+    # percentile: tiles just above the linear intercept (W = 110.2) have ages
+    # near zero and would otherwise wash out the scale.
+    lo, hi = np.percentile(d.logage, [2, 98])
     norm = Normalize(vmin=np.floor(lo), vmax=np.ceil(hi))
-    print(f"colour scale (2nd-98th pct): {10**norm.vmin:.0e} to "
-          f"{10**norm.vmax:.0e} yr")
+    print(f"colour scale (2nd-98th pct): {10**norm.vmin:.0e} to {10**norm.vmax:.0e} yr")
 
-    near = d[d["W_modern_l0"] < 130]
+    near = d[d["W"] < 130]
     if len(near):
         print(f"NOTE: {len(near)} tiles have W < 130, close to the linear "
-              f"intercept of 110.2 where the age collapses toward zero:")
-        for reg, g in near.groupby("region"):
-            print(f"      {reg:24s} {len(g):3d} tiles, "
-                  f"ages {g.linear.min():.1e} to {g.linear.max():.1e} yr")
+              f"intercept of {LIN_B} where the age collapses toward zero")
 
-    tag = ("groups" if args.groups else "tiles")
-    tag += "_hyst" if args.with_hyst else ""
-    hy = "t0 = Qs/(Qr x 0.2)" if args.with_hyst else "t0 = Qs/Qr"
-    sub = (f"arrows point the way ERA5 wind pushes the dunes | "
-           f"{args.intermittency_def} intermittency | linear growth law | {hy}")
-
+    what = ("dune migration direction (reviewed)" if args.arrows == "migration"
+            else "direction ERA5 winds push sand")
+    sub = f"arrows: {what} | Method B | linear growth law"
     os.makedirs(args.outdir, exist_ok=True)
-    plot_global(plotted, norm, os.path.join(args.outdir, f"age_map_global_{tag}.png"),
-                "Dune field ages and transport directions")
-    plot_panels(plotted, norm, os.path.join(args.outdir, f"age_map_panels_{tag}.png"),
+    plot_global(d, norm, os.path.join(args.outdir, f"age_map_global_{args.arrows}.png"),
+                "Dune field ages")
+    plot_panels(d, norm, os.path.join(args.outdir, f"age_map_panels_{args.arrows}.png"),
                 "Dune field ages by region\n" + sub)
 
 

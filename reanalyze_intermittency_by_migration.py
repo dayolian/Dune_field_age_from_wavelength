@@ -272,7 +272,7 @@ def parse_lat_lon(name):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default=".", help="era5_wind_ts directory")
-    ap.add_argument("--truth", default="dune_migration_and_lambda_corrected.xlsx")
+    ap.add_argument("--truth", default="_archive/dune_migration_and_lambda_corrected.xlsx")
     ap.add_argument("--reference", default=None,
                     help="flux_lambda_by_coordinate.csv, to verify this script "
                          "reproduces the original numbers")
