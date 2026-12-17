@@ -110,7 +110,7 @@ PAGE = """
         <img id="tileImg" src="{{ url_for('img', tb=row.tile_basename, kind='tile') }}">
         <svg id="tileOverlay" viewBox="0 0 100 100" preserveAspectRatio="none"></svg>
       </div>
-      <div class="legend-line"><span class="orig">- - -</span> original &nbsp; <span class="pick">&mdash;</span> your pick</div>
+      <div class="legend-line"><span class="orig">- - -</span> original &nbsp; <span class="pick">&mdash;&#9658;</span> your pick (arrow = direction dunes migrate toward)</div>
     </div>
 
     <div class="panel">
@@ -157,51 +157,87 @@ const compass = {N:0,NNE:22.5,NE:45,ENE:67.5,E:90,ESE:112.5,SE:135,SSE:157.5,S:1
 const origDeg = {{ (row.original_mig_deg if (row.original_mig_deg == row.original_mig_deg and row.original_mig_deg != "") else -1) }};
 let currentAngle = origDeg >= 0 ? origDeg : 0;
 
-function makeLine(svg, id, color, dash) {
-  const ln = document.createElementNS("http://www.w3.org/2000/svg", "line");
-  ln.setAttribute("id", id);
-  ln.setAttribute("x1", 50); ln.setAttribute("y1", 50);
+// Geometry is done in on-screen pixels (each overlay's viewBox is set to its
+// rendered size), so angles are true compass angles even on the non-square
+// tile image. Angles: 0 = north (up), clockwise. Lines point TOWARD the
+// migration direction; the arrowhead marks that end.
+const SVGNS = "http://www.w3.org/2000/svg";
+const BACK_FRAC = 0.35;   // pick line also extends this fraction of the radius past the centre, opposite the arrow
+
+function makeLine(svg, color, dash) {
+  const ln = document.createElementNS(SVGNS, "line");
   ln.setAttribute("stroke", color);
   ln.setAttribute("stroke-width", 2.2);
-  ln.setAttribute("vector-effect", "non-scaling-stroke");
   if (dash) ln.setAttribute("stroke-dasharray", dash);
   svg.appendChild(ln);
   return ln;
 }
 
-function angleToXY(deg) {
-  const rad = deg * Math.PI / 180;
-  return [50 + 46 * Math.sin(rad), 50 - 46 * Math.cos(rad)];
+function makeHead(svg, color) {
+  const p = document.createElementNS(SVGNS, "polygon");
+  p.setAttribute("fill", color);
+  svg.appendChild(p);
+  return p;
 }
 
-function setLine(ln, deg) {
-  const [x, y] = angleToXY(deg);
-  ln.setAttribute("x2", x); ln.setAttribute("y2", y);
+function geom(svg) {
+  const r = svg.getBoundingClientRect();
+  const w = r.width || 100, h = r.height || 100;
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  return { cx: w / 2, cy: h / 2, R: 0.46 * Math.min(w, h) };
+}
+
+function unit(deg) {
+  const a = deg * Math.PI / 180;
+  return [Math.sin(a), -Math.cos(a)];
+}
+
+// Draws one direction marker: line from (centre - backFrac*R) to near the
+// tip, plus an optional arrowhead at the tip.
+function setArrow(svg, ln, head, deg, backFrac) {
+  const g = geom(svg);
+  const [dx, dy] = unit(deg);
+  const L = Math.max(10, 0.1 * g.R), W = 0.5 * L;   // arrowhead length / half-width
+  const tx = g.cx + g.R * dx, ty = g.cy + g.R * dy;
+  const end = head ? g.R - 0.7 * L : g.R;            // stop line inside the arrowhead
+  ln.setAttribute("x1", g.cx - backFrac * g.R * dx); ln.setAttribute("y1", g.cy - backFrac * g.R * dy);
+  ln.setAttribute("x2", g.cx + end * dx);            ln.setAttribute("y2", g.cy + end * dy);
+  if (head) {
+    const bx = tx - L * dx, by = ty - L * dy, px = -dy, py = dx;
+    head.setAttribute("points",
+      `${tx},${ty} ${bx + W * px},${by + W * py} ${bx - W * px},${by - W * py}`);
+  }
 }
 
 const tileSvg = document.getElementById("tileOverlay");
 const roseSvg = document.getElementById("roseOverlay");
-const tilePick = makeLine(tileSvg, "tilePick", "#d99a4e", null);
-const rosePick = makeLine(roseSvg, "rosePick", "#d99a4e", null);
 let tileOrig = null, roseOrig = null;
 if (origDeg >= 0) {
-  tileOrig = makeLine(tileSvg, "tileOrig", "#1f6f3f", "4,3");
-  roseOrig = makeLine(roseSvg, "roseOrig", "#1f6f3f", "4,3");
-  setLine(tileOrig, origDeg); setLine(roseOrig, origDeg);
+  tileOrig = makeLine(tileSvg, "#1f6f3f", "4,3");
+  roseOrig = makeLine(roseSvg, "#1f6f3f", "4,3");
 }
+const tilePick = makeLine(tileSvg, "#d99a4e", null);
+const rosePick = makeLine(roseSvg, "#d99a4e", null);
+const tileHead = makeHead(tileSvg, "#d99a4e");
+const roseHead = makeHead(roseSvg, "#d99a4e");
 
 function redraw() {
-  setLine(tilePick, currentAngle);
-  setLine(rosePick, currentAngle);
+  if (tileOrig) { setArrow(tileSvg, tileOrig, null, origDeg, 0); setArrow(roseSvg, roseOrig, null, origDeg, 0); }
+  setArrow(tileSvg, tilePick, tileHead, currentAngle, BACK_FRAC);
+  setArrow(roseSvg, rosePick, roseHead, currentAngle, BACK_FRAC);
   document.getElementById('angleReadout').textContent = Math.round(currentAngle) + ' deg';
 }
 redraw();
+// Sizes are only known once the images load; redraw then and on resize.
+document.getElementById('tileImg').addEventListener('load', redraw);
+document.getElementById('roseImg').addEventListener('load', redraw);
+window.addEventListener('resize', redraw);
 
 function angleFromEvent(svg, evt) {
   const rect = svg.getBoundingClientRect();
-  const xpct = (evt.clientX - rect.left) / rect.width * 100;
-  const ypct = (evt.clientY - rect.top) / rect.height * 100;
-  let angle = Math.atan2(xpct - 50, 50 - ypct) * 180 / Math.PI;
+  const x = evt.clientX - rect.left - rect.width / 2;
+  const y = evt.clientY - rect.top - rect.height / 2;
+  let angle = Math.atan2(x, -y) * 180 / Math.PI;
   return ((angle % 360) + 360) % 360;
 }
 
